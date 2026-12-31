@@ -52,6 +52,10 @@ export type ClientMessage =
   | { t: "auth"; op: "register"; email: string; password: string; name: string }
   | { t: "auth"; op: "login"; email: string; password: string }
   | { t: "auth"; op: "resume"; token: string }
+  /** "Continue with Google": a Google Identity Services ID token. The
+   *  server verifies it against Google before trusting any claim in it
+   *  (see src/server/google.ts) and answers with the usual auth_ok. */
+  | { t: "auth_google"; idToken: string }
   | { t: "guest"; name: string }
   | { t: "queue" }
   | { t: "room_create" }
