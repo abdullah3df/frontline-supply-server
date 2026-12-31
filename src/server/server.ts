@@ -2,9 +2,10 @@
  * FRONTLINE: SUPPLY — authoritative online server (Node + ws).
  *
  * One WebSocket endpoint carries everything: email auth (scrypt-hashed,
- * see accounts.ts), guest entry, public matchmaking, private rooms with
- * codes, and in-match commands. Every game intent is validated here and
- * applied through the shared engine — clients are never trusted.
+ * see accounts.ts), Google sign-in (ID tokens verified in google.ts),
+ * guest entry, public matchmaking, private rooms with codes, and
+ * in-match commands. Every game intent is validated here and applied
+ * through the shared engine — clients are never trusted.
  *
  * The module is transport-thin on purpose: createFrontlineServer() builds
  * an http.Server + WebSocketServer pair that tests can bind to an
@@ -21,11 +22,23 @@ import type {
   ServerMessage,
 } from "../shared/protocol.js";
 import { AccountStore } from "./accounts.js";
+import {
+  createGoogleVerifier,
+  resolveGoogleClientId,
+  type GoogleVerifier,
+} from "./google.js";
 import { Room } from "./room.js";
 
 export interface FrontlineServerOptions {
   /** Where the account JSON file lives. */
   accountsFile: string;
+  /** Google OAuth client id that ID tokens are checked against (aud).
+   *  Defaults to the GOOGLE_CLIENT_ID env var, then the built-in
+   *  placeholder in google.ts. */
+  googleClientId?: string;
+  /** Injectable Google ID-token verifier (tests substitute a fake).
+   *  Defaults to the real tokeninfo-backed verifier. */
+  googleVerifier?: GoogleVerifier;
   /** Match length override in ticks (tests / quick games). */
   matchTicks?: number;
   /** Public queue: start this long after the 2nd human queues. */
@@ -138,6 +151,9 @@ function parseCommand(raw: unknown): GameCommand | null {
 
 export function createFrontlineServer(options: FrontlineServerOptions): FrontlineServer {
   const accounts = new AccountStore(options.accountsFile);
+  const googleVerifier =
+    options.googleVerifier ??
+    createGoogleVerifier(resolveGoogleClientId(options.googleClientId));
   const startDelayMs = options.publicStartDelayMs ?? 4000;
   const soloWaitMs = options.publicSoloWaitMs ?? 12000;
   const maxHumans = options.publicMaxHumans ?? 10;
@@ -295,6 +311,23 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
   }
 
   // ------------------------------------------------------------- messages
+  /** Shared tail of every successful sign-in: bind the account to the
+   *  connection and hand back the session. */
+  function applyAuthResult(
+    conn: Conn,
+    result: ReturnType<AccountStore["login"]>,
+  ): void {
+    if (!result.ok) {
+      send(conn, { t: "auth_error", error: result.error });
+      return;
+    }
+    conn.email = result.account.email;
+    conn.name = result.account.name;
+    conn.role = result.account.role;
+    conn.identified = true;
+    send(conn, { t: "auth_ok", token: result.token, account: result.account });
+  }
+
   function handleAuth(conn: Conn, msg: ClientMessage & { t: "auth" }): void {
     if (conn.room) {
       send(conn, { t: "auth_error", error: "bad_credentials" });
@@ -306,15 +339,33 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
         : msg.op === "login"
           ? accounts.login(msg.email, msg.password)
           : accounts.resume(msg.token);
-    if (!result.ok) {
-      send(conn, { t: "auth_error", error: result.error });
+    applyAuthResult(conn, result);
+  }
+
+  /** "Continue with Google": verify the ID token first (injectable
+   *  verifier — the real one asks Google's tokeninfo endpoint), then
+   *  find-or-create the account and open the usual session. */
+  async function handleGoogleAuth(conn: Conn, rawToken: unknown): Promise<void> {
+    if (conn.room) {
+      send(conn, { t: "auth_error", error: "bad_credentials" });
       return;
     }
-    conn.email = result.account.email;
-    conn.name = result.account.name;
-    conn.role = result.account.role;
-    conn.identified = true;
-    send(conn, { t: "auth_ok", token: result.token, account: result.account });
+    const idToken = asString(rawToken, 4096);
+    if (idToken === null) {
+      send(conn, { t: "auth_error", error: "google_token_invalid" });
+      return;
+    }
+    let claims: Awaited<ReturnType<GoogleVerifier>> = null;
+    try {
+      claims = await googleVerifier(idToken);
+    } catch {
+      claims = null;
+    }
+    if (!claims) {
+      send(conn, { t: "auth_error", error: "google_token_invalid" });
+      return;
+    }
+    applyAuthResult(conn, accounts.loginWithGoogle(claims.email, claims.name));
   }
 
   function handleMessage(conn: Conn, raw: string): void {
@@ -328,6 +379,10 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
     const msg = parsed as unknown as ClientMessage;
 
     switch (msg.t) {
+      case "auth_google": {
+        void handleGoogleAuth(conn, (parsed as { idToken?: unknown }).idToken);
+        return;
+      }
       case "auth": {
         // Field-level caps before the store ever sees them.
         if (msg.op === "register") {
