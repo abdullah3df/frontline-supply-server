@@ -13,6 +13,7 @@
  */
 import { createServer, type Server as HttpServer } from "node:http";
 import { randomInt } from "node:crypto";
+import { dirname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { TECH_IDS } from "../shared/types.js";
 import type {
@@ -28,10 +29,14 @@ import {
   type GoogleVerifier,
 } from "./google.js";
 import { Room } from "./room.js";
+import { StatsStore } from "./stats.js";
 
 export interface FrontlineServerOptions {
   /** Where the account JSON file lives. */
   accountsFile: string;
+  /** Where the lifetime player counters persist. Defaults to
+   *  `stats.json` in the same directory as the accounts file. */
+  statsFile?: string;
   /** Google OAuth client id that ID tokens are checked against (aud).
    *  Defaults to the GOOGLE_CLIENT_ID env var, then the built-in
    *  placeholder in google.ts. */
@@ -50,6 +55,22 @@ export interface FrontlineServerOptions {
   publicMaxHumans?: number;
 }
 
+/** The public player counters served at GET /stats — numbers only,
+ *  never any personal data. */
+export interface StatsSnapshot {
+  /** Registered accounts that exist. */
+  accounts: number;
+  /** Online matches started with at least one human (lifetime). */
+  matchesPlayed: number;
+  /** Of those, matches that included at least one guest (lifetime). */
+  guestMatches: number;
+  /** Humans connected right now (registered + guests, queued or in a
+   *  match). Memory-only: resets with the process, by design. */
+  onlineNow: number;
+  /** Matches running right now that contain a human. */
+  liveMatches: number;
+}
+
 export interface FrontlineServer {
   httpServer: HttpServer;
   accounts: AccountStore;
@@ -57,6 +78,8 @@ export interface FrontlineServer {
   close(): Promise<void>;
   activeRooms(): number;
   queuedHumans(): number;
+  /** The same numbers GET /stats serves. */
+  stats(): StatsSnapshot;
 }
 
 interface Conn {
@@ -150,7 +173,17 @@ function parseCommand(raw: unknown): GameCommand | null {
 }
 
 export function createFrontlineServer(options: FrontlineServerOptions): FrontlineServer {
-  const accounts = new AccountStore(options.accountsFile);
+  // Lifetime counters persist next to the accounts file; every new
+  // account (any provider) bumps the registered count the moment it is
+  // created, and the boot reconciliation covers accounts that predate
+  // the stats file.
+  const stats = new StatsStore(
+    options.statsFile ?? join(dirname(options.accountsFile), "stats.json"),
+  );
+  const accounts = new AccountStore(options.accountsFile, {
+    onAccountCreated: () => stats.recordAccountCreated(),
+  });
+  stats.reconcileAccounts(accounts.size);
   const googleVerifier =
     options.googleVerifier ??
     createGoogleVerifier(resolveGoogleClientId(options.googleClientId));
@@ -162,6 +195,17 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
     if (req.url === "/" || req.url === "/health") {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("FRONTLINE: SUPPLY server OK\n");
+    } else if (req.url === "/stats") {
+      // Public player counters for the lobby's live stats line. Numbers
+      // only — no names, no emails, nothing personal — so a wildcard
+      // CORS origin is safe and lets the game page (another origin)
+      // read them.
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      });
+      res.end(JSON.stringify(statsSnapshot()));
     } else {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("not found\n");
@@ -179,6 +223,21 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
 
   function send(conn: Conn, msg: ServerMessage): void {
     if (conn.ws.readyState === conn.ws.OPEN) conn.ws.send(JSON.stringify(msg));
+  }
+
+  /** Persisted lifetime counters + the live memory-only numbers. */
+  function statsSnapshot(): StatsSnapshot {
+    const persisted = stats.snapshot();
+    let onlineNow = 0;
+    for (const conn of conns) if (conn.identified) onlineNow += 1;
+    return {
+      accounts: persisted.accountsRegistered,
+      matchesPlayed: persisted.matchesPlayed,
+      guestMatches: persisted.guestMatches,
+      onlineNow,
+      // Rooms only ever exist because humans started them.
+      liveMatches: rooms.size,
+    };
   }
 
   function makeCode(): string {
@@ -234,6 +293,10 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
       senders.set(i + 1, conn);
       room.attach(i + 1);
     });
+    // Player counters: exactly one count per match start (public queue
+    // and private rooms both funnel through here). A match counts as a
+    // guest match when at least one seat is an account-less guest.
+    stats.recordMatchStart(members.some((c) => c.email === null));
     room.start();
   }
 
@@ -557,5 +620,6 @@ export function createFrontlineServer(options: FrontlineServerOptions): Frontlin
     },
     activeRooms: () => rooms.size,
     queuedHumans: () => queue.length,
+    stats: statsSnapshot,
   };
 }
