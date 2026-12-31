@@ -92,10 +92,20 @@ export class AccountStore {
   /** Live session tokens → account email. In-memory by design: a server
    *  restart simply asks players to sign in again. */
   private sessions = new Map<string, string>();
+  /** Fired once per brand-new account, at the moment it is inserted
+   *  (password registration or first Google sign-in — never on login).
+   *  The server wires this to the lifetime stats counters. */
+  private readonly onAccountCreated: (() => void) | null;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, opts?: { onAccountCreated?: () => void }) {
     this.filePath = filePath;
+    this.onAccountCreated = opts?.onAccountCreated ?? null;
     this.load();
+  }
+
+  /** How many accounts exist right now (the stats reconciliation input). */
+  get size(): number {
+    return this.accounts.size;
   }
 
   // ---------------------------------------------------------- persistence
@@ -173,6 +183,7 @@ export class AccountStore {
     };
     this.accounts.set(email, acc);
     this.save();
+    this.onAccountCreated?.();
     return this.openSession(acc);
   }
 
@@ -216,6 +227,7 @@ export class AccountStore {
       };
       this.accounts.set(email, acc);
       this.save();
+      this.onAccountCreated?.();
     }
     return this.openSession(acc);
   }
