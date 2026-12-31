@@ -1,0 +1,27 @@
+{
+  "dependencies": {
+    "d3-delaunay": "^6.0.4",
+    "ws": "^8.23.4"
+  },
+  "description": "FRONTLINE: SUPPLY \u2014 real-time multiplayer strategy built around supply lines & encirclement. Phase 1: shared deterministic core.",
+  "devDependencies": {
+    "@types/d3-delaunay": "^6.0.2",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  },
+  "name": "frontline-supply",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start:server": "node dist/server/server/index.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
